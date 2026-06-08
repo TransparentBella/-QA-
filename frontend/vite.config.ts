@@ -1,13 +1,15 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
+const backendUrl = process.env.QA_BACKEND_URL ?? 'http://localhost:8899'
+
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      '/api': 'http://localhost:8899',
-      '/media': 'http://localhost:8899',
+      '/api': backendUrl,
+      '/media': backendUrl,
     },
   },
 })

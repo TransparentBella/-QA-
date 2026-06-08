@@ -10,6 +10,7 @@ backend/.venv/
 frontend/node_modules/
 frontend/dist/
 frontend/dist-ssr/
+frontend/.venvf/
 
 # Env / secrets
 .env
@@ -44,3 +45,4 @@ media/
 setup_local_db.py
 instruct.md
 backend/.venv
+

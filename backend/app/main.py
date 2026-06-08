@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from jose import JWTError, jwt
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -24,6 +24,8 @@ DATA_DIR = os.environ.get('ICEARTBENCH_DATA_DIR', os.path.join(ICEARTBENCH_ROOT,
 DATA_DB_PATH = os.path.join(DATA_DIR, 'local_dev.db')
 MEDIA_DIR = os.environ.get('ICEARTBENCH_MEDIA_DIR', os.path.join(ICEARTBENCH_ROOT, 'media'))
 REVIEW_DYNAMIC_DIR = os.path.join(DATA_DIR, 'review_pools', 'dynamic')
+VIDEO_DIR = os.path.join(DATA_DIR, 'video')
+VIDEO_EXTENSIONS = {'.mp4', '.webm', '.mov', '.m4v'}
 
 JWT_SECRET = os.environ.get('APP_JWT_SECRET', 'dev-secret-change-me')
 JWT_ALGORITHM = 'HS256'
@@ -273,12 +275,45 @@ def _ensure_review_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+
+def _ensure_video_annotation_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        '''
+        CREATE TABLE IF NOT EXISTS video_timestamp_annotations (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL CHECK (kind IN ('hard_action', 'footwork')),
+            video_group TEXT NOT NULL,
+            video_name TEXT NOT NULL,
+            video_path TEXT NOT NULL,
+            video_uri TEXT NOT NULL,
+            markers_json TEXT NOT NULL,
+            created_by_id TEXT NOT NULL,
+            created_by_name TEXT NOT NULL,
+            is_completed INTEGER NOT NULL DEFAULT 1,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            UNIQUE(kind, video_path)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_video_timestamp_annotations_kind
+        ON video_timestamp_annotations(kind);
+
+        CREATE INDEX IF NOT EXISTS idx_video_timestamp_annotations_video_path
+        ON video_timestamp_annotations(video_path);
+        '''
+    )
+    existing = _table_columns(conn, 'video_timestamp_annotations')
+    if 'is_completed' not in existing:
+        conn.execute('ALTER TABLE video_timestamp_annotations ADD COLUMN is_completed INTEGER NOT NULL DEFAULT 1')
+
+
 def _ensure_runtime_schema() -> None:
     os.makedirs(REVIEW_DYNAMIC_DIR, exist_ok=True)
     conn = _db_connect()
     try:
         _ensure_users_schema(conn)
         _ensure_review_schema(conn)
+        _ensure_video_annotation_schema(conn)
 
         cur = conn.execute('SELECT COUNT(*) AS c FROM users')
         if cur.fetchone()['c'] == 0:
@@ -435,8 +470,55 @@ class ReviewItemsResponse(BaseModel):
     items: list[ReviewItemOut]
 
 
+
+
 class ModifyReviewRequest(BaseModel):
     answer: str = Field(min_length=1)
+
+
+class VideoMarkerIn(BaseModel):
+    timestamp_seconds: float = Field(ge=0)
+    note: str = Field(default='', max_length=2000)
+
+
+class SaveVideoAnnotationRequest(BaseModel):
+    kind: Literal['hard_action', 'footwork']
+    video_path: str
+    markers: list[VideoMarkerIn] = Field(min_length=1)
+    is_completed: bool = True
+
+    @model_validator(mode='after')
+    def _validate_markers(self) -> 'SaveVideoAnnotationRequest':
+        if self.kind == 'footwork':
+            for marker in self.markers:
+                if not marker.note.strip():
+                    raise ValueError('footwork markers require notes')
+        return self
+
+
+class VideoMarkerOut(BaseModel):
+    timestamp_seconds: float
+    note: str
+
+
+class VideoAnnotationItemOut(BaseModel):
+    kind: Literal['hard_action', 'footwork']
+    video_group: str
+    video_name: str
+    video_path: str
+    video_uri: str
+    is_completed: bool
+    completed_by: str | None = None
+    completed_at: str | None = None
+    markers: list[VideoMarkerOut] = Field(default_factory=list)
+
+
+class VideoAnnotationItemsResponse(BaseModel):
+    items: list[VideoAnnotationItemOut]
+
+
+class VideoAnnotationSaveResponse(BaseModel):
+    item: VideoAnnotationItemOut
 
 
 def _row_to_review_item(row: sqlite3.Row) -> ReviewItemOut:
@@ -460,6 +542,127 @@ def _row_to_review_item(row: sqlite3.Row) -> ReviewItemOut:
         modified_at=_ms_to_iso(row['modified_at_ms']),
         modified_by=row['modified_by'],
     )
+
+
+
+def _video_sort_key(name: str) -> list[int | str]:
+    parts: list[int | str] = []
+    current = ''
+    mode: Literal['digit', 'text'] | None = None
+    for char in name:
+        char_mode: Literal['digit', 'text'] = 'digit' if char.isdigit() else 'text'
+        if mode is None or char_mode == mode:
+            current += char
+        else:
+            parts.append(int(current) if mode == 'digit' else current.lower())
+            current = char
+        mode = char_mode
+    if current:
+        parts.append(int(current) if mode == 'digit' else current.lower())
+    return parts
+
+
+def _annotation_groups(kind: Literal['hard_action', 'footwork']) -> list[str]:
+    if kind == 'hard_action':
+        return ['Chsq']
+    return ['stsq', 'Chsq']
+
+
+def _video_group_dir(group: str) -> str:
+    exact_path = os.path.join(VIDEO_DIR, group)
+    if os.path.isdir(exact_path):
+        return exact_path
+
+    if os.path.isdir(VIDEO_DIR):
+        lower_group = group.lower()
+        for entry in os.listdir(VIDEO_DIR):
+            path = os.path.join(VIDEO_DIR, entry)
+            if os.path.isdir(path) and entry.lower() == lower_group:
+                return path
+
+    raise HTTPException(status_code=500, detail=f'Video folder not found: {group}')
+
+
+def _relative_media_path(path: str) -> str:
+    rel_path = os.path.relpath(path, DATA_DIR).replace(os.sep, '/')
+    return f'/media/{rel_path}'
+
+
+def _list_annotation_video_rows(kind: Literal['hard_action', 'footwork']) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for requested_group in _annotation_groups(kind):
+        group_dir = _video_group_dir(requested_group)
+        group_name = os.path.basename(group_dir)
+        for name in sorted(os.listdir(group_dir), key=_video_sort_key):
+            full_path = os.path.join(group_dir, name)
+            if not os.path.isfile(full_path):
+                continue
+            extension = os.path.splitext(name)[1].lower()
+            if extension not in VIDEO_EXTENSIONS:
+                continue
+            rel_video_path = os.path.relpath(full_path, DATA_DIR).replace(os.sep, '/')
+            rows.append(
+                {
+                    'video_group': group_name,
+                    'video_name': name,
+                    'video_path': rel_video_path,
+                    'video_uri': _relative_media_path(full_path),
+                }
+            )
+    return rows
+
+
+def _annotation_row_to_item(
+    video: dict[str, str],
+    kind: Literal['hard_action', 'footwork'],
+    annotation: sqlite3.Row | None,
+) -> VideoAnnotationItemOut:
+    markers: list[VideoMarkerOut] = []
+    if annotation:
+        try:
+            loaded_markers = json.loads(annotation['markers_json'])
+        except json.JSONDecodeError:
+            loaded_markers = []
+        markers = [
+            VideoMarkerOut(
+                timestamp_seconds=float(marker.get('timestamp_seconds', 0)),
+                note=str(marker.get('note', '')),
+            )
+            for marker in loaded_markers
+            if isinstance(marker, dict)
+        ]
+
+    return VideoAnnotationItemOut(
+        kind=kind,
+        video_group=video['video_group'],
+        video_name=video['video_name'],
+        video_path=video['video_path'],
+        video_uri=video['video_uri'],
+        is_completed=bool(annotation['is_completed']) if annotation else False,
+        completed_by=annotation['created_by_name'] if annotation else None,
+        completed_at=_ms_to_iso(annotation['updated_at_ms']) if annotation and annotation['is_completed'] else None,
+        markers=markers,
+    )
+
+
+def _annotation_item_for_video(
+    db: sqlite3.Connection,
+    kind: Literal['hard_action', 'footwork'],
+    video_path: str,
+) -> VideoAnnotationItemOut:
+    allowed_videos = {video['video_path']: video for video in _list_annotation_video_rows(kind)}
+    video = allowed_videos.get(video_path)
+    if not video:
+        raise HTTPException(status_code=404, detail='Video is not available for this annotation kind')
+    annotation = db.execute(
+        '''
+        SELECT *
+        FROM video_timestamp_annotations
+        WHERE kind = ? AND video_path = ?
+        ''',
+        (kind, video_path),
+    ).fetchone()
+    return _annotation_row_to_item(video, kind, annotation)
 
 
 def _load_review_item(db: sqlite3.Connection, item_id: str) -> sqlite3.Row:
@@ -646,6 +849,109 @@ def review_items(
         tuple(params),
     )
     return ReviewItemsResponse(items=[_row_to_review_item(row) for row in cur.fetchall()])
+
+
+@app.get('/api/v1/video-annotations', response_model=VideoAnnotationItemsResponse)
+def video_annotations(
+    kind: Literal['hard_action', 'footwork'],
+    current_user: CurrentUser = Depends(get_current_user),
+    db: sqlite3.Connection = Depends(get_db),
+) -> VideoAnnotationItemsResponse:
+    del current_user
+    videos = _list_annotation_video_rows(kind)
+    annotations = db.execute(
+        '''
+        SELECT *
+        FROM video_timestamp_annotations
+        WHERE kind = ?
+        ''',
+        (kind,),
+    ).fetchall()
+    annotation_by_path = {row['video_path']: row for row in annotations}
+    return VideoAnnotationItemsResponse(
+        items=[_annotation_row_to_item(video, kind, annotation_by_path.get(video['video_path'])) for video in videos]
+    )
+
+
+@app.post('/api/v1/video-annotations', response_model=VideoAnnotationSaveResponse)
+def save_video_annotation(
+    payload: SaveVideoAnnotationRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: sqlite3.Connection = Depends(get_db),
+) -> VideoAnnotationSaveResponse:
+    videos = {video['video_path']: video for video in _list_annotation_video_rows(payload.kind)}
+    video = videos.get(payload.video_path)
+    if not video:
+        raise HTTPException(status_code=404, detail='Video is not available for this annotation kind')
+
+    existing = db.execute(
+        '''
+        SELECT *
+        FROM video_timestamp_annotations
+        WHERE kind = ? AND video_path = ?
+        ''',
+        (payload.kind, payload.video_path),
+    ).fetchone()
+
+    markers = [
+        {
+            'timestamp_seconds': round(float(marker.timestamp_seconds), 3),
+            'note': marker.note.strip(),
+        }
+        for marker in sorted(payload.markers, key=lambda item: item.timestamp_seconds)
+    ]
+    if payload.kind == 'footwork' and any(not marker['note'] for marker in markers):
+        raise HTTPException(status_code=400, detail='footwork markers require notes')
+
+    now = _utc_ms()
+    if existing:
+        db.execute(
+            '''
+            UPDATE video_timestamp_annotations
+            SET video_group = ?, video_name = ?, video_uri = ?, markers_json = ?,
+                created_by_id = ?, created_by_name = ?, is_completed = ?, updated_at_ms = ?
+            WHERE kind = ? AND video_path = ?
+            ''',
+            (
+                video['video_group'],
+                video['video_name'],
+                video['video_uri'],
+                json.dumps(markers, ensure_ascii=False),
+                current_user.id,
+                current_user.name,
+                1 if payload.is_completed else 0,
+                now,
+                payload.kind,
+                video['video_path'],
+            ),
+        )
+    else:
+        db.execute(
+            '''
+            INSERT INTO video_timestamp_annotations (
+                id, kind, video_group, video_name, video_path, video_uri, markers_json,
+                created_by_id, created_by_name, is_completed, created_at_ms, updated_at_ms
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''',
+            (
+                _uuid(),
+                payload.kind,
+                video['video_group'],
+                video['video_name'],
+                video['video_path'],
+                video['video_uri'],
+                json.dumps(markers, ensure_ascii=False),
+                current_user.id,
+                current_user.name,
+                1 if payload.is_completed else 0,
+                now,
+                now,
+            ),
+        )
+    db.commit()
+
+    return VideoAnnotationSaveResponse(item=_annotation_item_for_video(db, payload.kind, payload.video_path))
 
 
 @app.get('/api/v1/review-items/{item_id}', response_model=ReviewItemOut)

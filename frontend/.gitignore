@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+annotation_tool/QA/frontend/.venvf
+annotation_tool/QA/frontend/.venvf/
